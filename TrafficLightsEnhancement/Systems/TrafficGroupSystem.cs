@@ -27,6 +27,8 @@ public partial class TrafficGroupSystem : GameSystemBase
 	private EntityQuery m_LockstepDiagnosticQuery;
 	private SimulationSystem m_SimulationSystem;
 	private readonly Dictionary<Entity, string> m_LastMovementMappingFailureReports = new();
+	private readonly UpdateMembershipIndex<Entity, Entity> m_UpdateMembers = new();
+	private bool m_UsingUpdateMembers;
 
 	protected override void OnCreate()
 	{
@@ -53,45 +55,55 @@ public partial class TrafficGroupSystem : GameSystemBase
 			Mod.m_Setting != null
 			&& Mod.m_Setting.m_ShowTransitSignalPriorityDiagnostics);
 
-		float currentTick = m_SimulationSystem.frameIndex;
-		
-		var groups = m_GroupQuery.ToEntityArray(Allocator.Temp);
-		var groupComponents = m_GroupQuery.ToComponentDataArray<TrafficGroup>(Allocator.Temp);
-		
-		for (int i = 0; i < groups.Length; i++)
+		if (m_GroupQuery.IsEmptyIgnoreFilter) return;
+		using var groups = m_GroupQuery.ToEntityArray(Allocator.Temp);
+		using var groupComponents = m_GroupQuery.ToComponentDataArray<TrafficGroup>(Allocator.Temp);
+		bool hasCoordinatedGroup = false;
+		for (int i = 0; i < groupComponents.Length; i++)
+			hasCoordinatedGroup |= groupComponents[i].m_IsCoordinated;
+		if (!hasCoordinatedGroup) return;
+		m_UpdateMembers.Clear();
+		using (var entities = m_MemberQuery.ToEntityArray(Allocator.Temp))
+		using (var components = m_MemberQuery.ToComponentDataArray<TrafficGroupMember>(Allocator.Temp))
 		{
-			var groupEntity = groups[i];
-			var group = groupComponents[i];
-			
-			if (!group.m_IsCoordinated)
-			{
-				continue;
-			}
-
-			Entity leaderEntity = GetGroupLeader(groupEntity);
-			RefreshGroupRuntimeState(groupEntity, leaderEntity);
-			RefreshMovementMappings(groupEntity, leaderEntity);
-			
-			group.m_CycleTimer += 1f;
-			if (group.m_CycleTimer >= group.m_CycleLength)
-			{
-				group.m_CycleTimer = 0f;
-			}
-			UpdateMasterClock(groupEntity, ref group);
-			ApplyCoordination(groupEntity, group);
-			EntityManager.SetComponentData(groupEntity, group);
+			for (int i = 0; i < entities.Length; i++)
+				m_UpdateMembers.Add(components[i].m_GroupEntity, entities[i]);
 		}
-		
-		groups.Dispose();
-		groupComponents.Dispose();
+		m_UsingUpdateMembers = true;
+		try
+		{
+			for (int i = 0; i < groups.Length; i++)
+			{
+				var groupEntity = groups[i];
+				var group = groupComponents[i];
+				if (!group.m_IsCoordinated) continue;
+
+				Entity leaderEntity = GetGroupLeader(groupEntity);
+				RefreshGroupRuntimeState(groupEntity, leaderEntity);
+				RefreshMovementMappings(groupEntity, leaderEntity);
+
+				group.m_CycleTimer += 1f;
+				if (group.m_CycleTimer >= group.m_CycleLength)
+					group.m_CycleTimer = 0f;
+				UpdateMasterClock(groupEntity, ref group);
+				ApplyCoordination(groupEntity, group);
+				EntityManager.SetComponentData(groupEntity, group);
+			}
+		}
+		finally
+		{
+			// UI mutations outside this update must always see fresh ECS membership.
+			m_UsingUpdateMembers = false;
+			m_UpdateMembers.Clear();
+		}
 	}
 
 	private void MaintainLockstepDiagnosticsComponents(bool diagnosticsEnabled)
 	{
-		using NativeArray<Entity> memberEntities =
-			m_MemberQuery.ToEntityArray(Allocator.Temp);
 		if (diagnosticsEnabled)
 		{
+			using NativeArray<Entity> memberEntities =
+				m_MemberQuery.ToEntityArray(Allocator.Temp);
 			foreach (Entity memberEntity in memberEntities)
 			{
 				if (!EntityManager.HasComponent<TrafficGroupLockstepDebugState>(memberEntity))
@@ -115,6 +127,7 @@ public partial class TrafficGroupSystem : GameSystemBase
 			return;
 		}
 
+		if (m_LockstepDiagnosticQuery.IsEmptyIgnoreFilter) return;
 		using NativeArray<Entity> existingDiagnosticEntities =
 			m_LockstepDiagnosticQuery.ToEntityArray(Allocator.Temp);
 		foreach (Entity diagnosticEntity in existingDiagnosticEntities)
@@ -161,6 +174,7 @@ public partial class TrafficGroupSystem : GameSystemBase
 
 		TrafficGroupPhaseSignature[] leaderSignatures =
 			BuildPhaseSignatures(leaderEntity, leaderLights);
+		bool leaderUsesCustomPhase = UsesCustomPhase(leaderEntity);
 		var members = GetGroupMembers(groupEntity);
 		foreach (Entity memberEntity in members)
 		{
@@ -174,11 +188,11 @@ public partial class TrafficGroupSystem : GameSystemBase
 			}
 
 			TrafficGroupPhaseSignature[] memberSignatures =
-				BuildPhaseSignatures(memberEntity, memberLights);
+				memberEntity == leaderEntity ? leaderSignatures : BuildPhaseSignatures(memberEntity, memberLights);
 			TrafficGroupPhaseMap phaseMap = default;
 			TrafficGroupMovementMappingFailure mappingFailure;
 			bool useIdentityMapping = memberEntity == leaderEntity
-				|| (UsesCustomPhase(leaderEntity) && UsesCustomPhase(memberEntity));
+				|| (leaderUsesCustomPhase && UsesCustomPhase(memberEntity));
 			bool mapped = useIdentityMapping
 				? TrafficGroupMovementMappingPolicy.TryBuildIdentity(
 					leaderSignatures,
@@ -582,6 +596,12 @@ public partial class TrafficGroupSystem : GameSystemBase
 
 		if (groupEntity == Entity.Null)
 		{
+			return members;
+		}
+		if (m_UsingUpdateMembers)
+		{
+			var indexedMembers = m_UpdateMembers.GetMembers(groupEntity);
+			for (int i = 0; i < indexedMembers.Count; i++) members.Add(indexedMembers[i]);
 			return members;
 		}
 

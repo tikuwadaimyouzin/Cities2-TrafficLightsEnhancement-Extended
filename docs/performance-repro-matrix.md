@@ -13,6 +13,23 @@ The matrix separates three costs that are easy to mix together:
 
 ## Run rules
 
+### Group membership refactor (2026-12-06)
+
+`TrafficGroupSystem` now captures membership once per coordinated update and
+reuses an ordered index for nested group lookups. Outside that update, UI calls
+still query current ECS data. The index is cleared in `finally`, so group edits
+cannot reuse an earlier frame's membership. Managed list capacity is reused;
+the pure regression suite checks ordering, reassignment/removal and zero steady
+state allocations over 1,000 rebuilds. Per-call native result lists still exist.
+Diagnostic-off updates avoid the unused member array, and phase signature
+construction reuses the leader's signatures for the leader's own mapping.
+
+For in-game A/B runs include no groups, uncoordinated groups, many small groups,
+one large group, diagnostics on/off, green wave, and editing/joining/removing
+members while the panel is open. Signal decisions and update intervals are
+unchanged. No in-game FPS improvement or long-session stability is claimed by
+the offline tests alone.
+
 - Test on a copied save, not the maintainer's primary city save.
 - Use the same camera position, zoom, overlays, and graphics settings for every
   run in the set.

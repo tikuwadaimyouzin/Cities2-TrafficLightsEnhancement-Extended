@@ -221,8 +221,9 @@ public sealed class TrafficGroupSystemSourceTests
             "bool useIdentityMapping = memberEntity == leaderEntity",
             refreshMappings);
         Assert.Contains(
-            "UsesCustomPhase(leaderEntity) && UsesCustomPhase(memberEntity)",
+            "leaderUsesCustomPhase && UsesCustomPhase(memberEntity)",
             refreshMappings);
+        Assert.Contains("leaderUsesCustomPhase = UsesCustomPhase(leaderEntity)", refreshMappings);
         Assert.Contains(
             "TrafficGroupMovementMappingPolicy.TryBuildIdentity",
             refreshMappings);
